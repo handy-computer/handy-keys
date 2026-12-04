@@ -228,6 +228,8 @@ struct CallbackCtx {
     presses: RefCell<PressBlocking>,
     /// We switched the tap off because the accessibility permission is gone.
     paused: Cell<bool>,
+    /// Counts the pauses, so a recheck chain left from an earlier pause stops.
+    pause_epoch: Cell<u64>,
     /// The permission check (`may_run_active_tap`); replaced in tests.
     is_trusted: fn() -> bool,
 }
@@ -239,6 +241,7 @@ impl CallbackCtx {
             tap: Cell::new(None),
             presses: RefCell::new(PressBlocking::default()),
             paused: Cell::new(false),
+            pause_epoch: Cell::new(0),
             is_trusted,
         }
     }
@@ -265,9 +268,45 @@ impl CallbackCtx {
         // notification, which fires for any app's permission change.
         if !trusted {
             log::warn!("accessibility permission revoked; event tap paused");
+            let epoch = self.pause_epoch.get().wrapping_add(1);
+            self.pause_epoch.set(epoch);
+            self.schedule_paused_recheck(epoch, 0);
         } else if was_paused {
             log::info!("accessibility permission granted; event tap resumed");
             self.resync_after_gap();
+        }
+    }
+
+    /// While paused, check the permission again on a backoff, in case no tccd
+    /// notification comes when it returns (or a check said "revoked" by
+    /// mistake): without this the hotkeys would stay off until a restart.
+    /// Only runs while paused, so an enabled tap sees no extra checks.
+    fn schedule_paused_recheck(&self, epoch: u64, attempt: usize) {
+        let Some(run_loop) = CFRunLoop::current() else {
+            return;
+        };
+        let run_loop = TapRunLoop(run_loop);
+        let delay = PAUSED_RECHECK_DELAYS_SECS[attempt.min(PAUSED_RECHECK_DELAYS_SECS.len() - 1)];
+        let recheck = block2::RcBlock::new(move || {
+            run_loop.on_tap_thread(move |ctx| ctx.recheck_while_paused(epoch, attempt));
+        });
+        unsafe {
+            dispatch_after(
+                dispatch_time(0, delay * 1_000_000_000),
+                dispatch_get_global_queue(0, 0),
+                &recheck,
+            );
+        }
+    }
+
+    fn recheck_while_paused(&self, epoch: u64, attempt: usize) {
+        let current = || self.paused.get() && self.pause_epoch.get() == epoch;
+        if !current() {
+            return;
+        }
+        self.check_access();
+        if current() {
+            self.schedule_paused_recheck(epoch, attempt.saturating_add(1));
         }
     }
 
@@ -293,6 +332,10 @@ const TCC_ACCESS_CHANGED: &std::ffi::CStr = c"com.apple.tcc.access.changed";
 /// WindowServer had not picked it up yet.
 const ACCESS_RECHECK_DELAY_NANOS: i64 = 500_000_000;
 
+/// Delays between the permission checks while the tap is paused; the last
+/// one repeats until the tap is back on.
+const PAUSED_RECHECK_DELAYS_SECS: [i64; 4] = [1, 5, 30, 300];
+
 extern "C" {
     fn notify_register_dispatch(
         name: *const std::ffi::c_char,
@@ -315,11 +358,17 @@ impl TapRunLoop {
     /// Run `CallbackCtx::check_access` on the tap thread. Callable from any
     /// thread; does nothing once the tap thread has left its run loop.
     fn check_access(&self) {
-        let block = block2::StackBlock::new(|| {
+        self.on_tap_thread(CallbackCtx::check_access);
+    }
+
+    /// Run `f` with the tap thread's CallbackCtx, on that thread. Callable
+    /// from any thread; does nothing once the tap thread has left its run loop.
+    fn on_tap_thread(&self, f: impl Fn(&CallbackCtx) + Clone + 'static) {
+        let block = block2::StackBlock::new(move || {
             let ctx = TAP_CTX.with(Cell::get);
             if !ctx.is_null() {
                 // Safety: run_event_tap clears TAP_CTX before freeing it.
-                unsafe { &*ctx }.check_access();
+                f(unsafe { &*ctx });
             }
         });
         unsafe {
@@ -1076,6 +1125,34 @@ mod tests {
         );
     }
 
+    /// While paused, a recheck brings the tap back once the permission
+    /// returns, even without a tccd notification. A recheck chain left from
+    /// an earlier pause does nothing.
+    #[test]
+    fn paused_recheck_resumes_and_stale_chains_stop() {
+        let set_trusted = |trusted| FAKE_TRUSTED.with(|t| t.set(trusted));
+        let tap = create_test_tap();
+        let ctx = make_ctx_trusting(tap.as_ref(), fake_trusted);
+
+        set_trusted(false);
+        ctx.check_access();
+        let first = ctx.pause_epoch.get();
+        ctx.recheck_while_paused(first, 0);
+        assert!(ctx.paused.get(), "still revoked: stays paused");
+
+        set_trusted(true);
+        ctx.check_access();
+        set_trusted(false);
+        ctx.check_access();
+        assert_ne!(ctx.pause_epoch.get(), first, "a new pause, a new chain");
+
+        set_trusted(true);
+        ctx.recheck_while_paused(first, 3);
+        assert!(ctx.paused.get(), "the stale chain does nothing");
+        ctx.recheck_while_paused(ctx.pause_epoch.get(), 0);
+        assert!(!ctx.paused.get(), "the current chain resumes the tap");
+    }
+
     static E2E_TRUSTED: AtomicBool = AtomicBool::new(true);
     fn e2e_trusted() -> bool {
         E2E_TRUSTED.load(std::sync::atomic::Ordering::SeqCst)
@@ -1127,7 +1204,12 @@ mod tests {
         thread::sleep(Duration::from_millis(600));
         assert!(!f20_arrives(), "the second check caught the revoke");
 
+        // Granted again without a tccd notification: the paused recheck
+        // (first one 1s after the pause) brings the tap back.
         set_trusted(true);
+        thread::sleep(Duration::from_millis(1500));
+        assert!(f20_arrives(), "the paused recheck resumed the tap");
+
         running.store(false, std::sync::atomic::Ordering::SeqCst);
         run_loop.stop();
         handle.join().unwrap();
