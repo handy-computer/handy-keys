@@ -30,6 +30,7 @@ path = "examples/diagnostic.rs"
 bitflags = { version = "2", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+log = "0.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

@@ -260,7 +260,13 @@ impl CallbackCtx {
             // Safety: the tap outlives the context (see run_event_tap).
             CGEvent::tap_enable(unsafe { tap.as_ref() }, trusted);
         }
-        if self.paused.replace(!trusted) {
+        let was_paused = self.paused.replace(!trusted);
+        // Log only the transitions: the check also runs on every tccd
+        // notification, which fires for any app's permission change.
+        if !trusted {
+            log::warn!("accessibility permission revoked; event tap paused");
+        } else if was_paused {
+            log::info!("accessibility permission granted; event tap resumed");
             self.resync_after_gap();
         }
     }
