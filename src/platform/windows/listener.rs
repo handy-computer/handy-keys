@@ -26,7 +26,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::error::Result;
 use crate::platform::state::{
-    release_events, stale_modifiers, swallow_modifier_event, BlockingHotkeys, RECONCILABLE,
+    release_events, stale_modifiers, swallow_modifier_event, BlockingHotkeys, KeyPresses,
+    RECONCILABLE,
 };
 use crate::types::{Key, KeyEvent, Modifiers};
 
@@ -107,6 +108,10 @@ struct HookContext {
     /// GetAsyncKeyState reports these keys as up for as long as they are
     /// held. Reconciliation counts them as held instead (cjpais/Handy#2398).
     swallowed_modifiers: Modifiers,
+    /// Whether each regular key's press was blocked, so its repeats and its
+    /// release follow the press instead of the modifiers held at the time
+    /// (Space↓ Ctrl↓ Space↑ with Ctrl+Space blocked left Space stuck down).
+    key_presses: KeyPresses,
 }
 
 thread_local! {
@@ -274,6 +279,8 @@ fn reconcile_modifiers_in_context() {
             // the hook's sight (secure desktop, suspend). Nothing vouches
             // for it being held any more, so trust the system alone here.
             ctx.swallowed_modifiers = Modifiers::empty();
+            // Key-ups of regular keys may have been missed the same way.
+            ctx.key_presses.forget_all();
             reconcile_modifiers(ctx);
         }
     });
@@ -425,6 +432,7 @@ pub(crate) fn spawn(blocking_hotkeys: Option<BlockingHotkeys>) -> Result<Windows
                 altgr_phantom_ctrl: false,
                 menu_mask_sent: false,
                 swallowed_modifiers: Modifiers::empty(),
+                key_presses: KeyPresses::default(),
             });
         });
 
@@ -633,12 +641,15 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 reconcile_modifiers(ctx);
 
                 if let Some(key) = map_key(vk_code, scan_code, is_extended) {
-                    // Regular key event
-                    should_block = should_block_hotkey(
+                    // Regular key event. Decided on the press: the app must
+                    // see the release of every press it saw, or the key
+                    // stays down (Space↓ Ctrl↓ Space↑ with Ctrl+Space).
+                    let matches_hotkey = should_block_hotkey(
                         &ctx.blocking_hotkeys,
                         ctx.current_modifiers,
                         Some(key),
                     );
+                    should_block = ctx.key_presses.decide(key, is_key_down, matches_hotkey);
 
                     // The shell can no longer see the key we are about to
                     // swallow; without a substitute, releasing Win/Alt would
@@ -1104,6 +1115,7 @@ mod tests {
             altgr_phantom_ctrl: false,
             menu_mask_sent: true,
             swallowed_modifiers: Modifiers::empty(),
+            key_presses: KeyPresses::default(),
         };
         reconcile_modifiers(&mut ctx);
         assert_eq!(ctx.current_modifiers, Modifiers::empty());
@@ -1129,6 +1141,7 @@ mod tests {
             altgr_phantom_ctrl: false,
             menu_mask_sent: false,
             swallowed_modifiers: Modifiers::OPT_LEFT,
+            key_presses: KeyPresses::default(),
         };
         reconcile_modifiers(&mut ctx);
         assert_eq!(ctx.current_modifiers, Modifiers::OPT_LEFT);
@@ -1148,6 +1161,7 @@ mod tests {
             altgr_phantom_ctrl: false,
             menu_mask_sent: false,
             swallowed_modifiers: Modifiers::OPT_LEFT,
+            key_presses: KeyPresses::default(),
         };
         reconcile_modifiers(&mut ctx);
         assert_eq!(ctx.current_modifiers, Modifiers::OPT_LEFT);
@@ -1169,6 +1183,7 @@ mod tests {
                 altgr_phantom_ctrl: false,
                 menu_mask_sent: false,
                 swallowed_modifiers: Modifiers::OPT_LEFT,
+                key_presses: KeyPresses::default(),
             });
         });
         reconcile_modifiers_in_context();
