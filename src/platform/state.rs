@@ -6,7 +6,6 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use crate::types::Hotkey;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::types::Key;
 use crate::types::{KeyEvent, Modifiers};
 
@@ -129,6 +128,131 @@ pub fn swallow_modifier_event(
         swallowed.insert(modifier);
     }
     swallowed.contains(modifier)
+}
+
+/// Per-press blocking decisions for regular (non-modifier) keys: the
+/// counterpart of [`swallow_modifier_event`] for keys such as the Space of
+/// Ctrl+Space.
+///
+/// Judging every event on the modifiers held at that moment breaks the
+/// down/up pairing whenever the modifiers change in the middle of a press:
+/// Space↓ (passes, no Ctrl yet) Ctrl↓ Space↑ (matches Ctrl+Space: blocked)
+/// leaves Space held down in the focused app and in the system key state,
+/// e.g. Photoshop's spring-loaded Hand/Zoom tool stays on and the brush stops
+/// painting. So the decision is made on the press, and the release follows
+/// it: a release is blocked only if its press was.
+///
+/// Repeats of a blocked press stay blocked. Repeats of a press that passed
+/// are still judged on their own, as before: the manager fires the hotkey on
+/// a matching repeat, so letting that repeat through would reach the app as
+/// well. Blocking a repeat is harmless, its release still gets through.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Default)]
+pub struct KeyPresses {
+    /// Each key currently held -> whether its press was blocked.
+    decided: std::collections::HashMap<Key, bool>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl KeyPresses {
+    /// Whether to block this event. `matches_hotkey`: whether the event,
+    /// judged on the modifiers held right now, matches a blocking hotkey.
+    pub fn decide(&mut self, key: Key, is_key_down: bool, matches_hotkey: bool) -> bool {
+        if !is_key_down {
+            // A press we never saw (held before the hook was installed, or
+            // forgotten) may have reached the app: never block its release.
+            return self.decided.remove(&key).unwrap_or(false);
+        }
+        match self.decided.get(&key) {
+            // Windows reports auto-repeats as further key-downs.
+            Some(true) => true,
+            Some(false) => matches_hotkey,
+            None => {
+                self.decided.insert(key, matches_hotkey);
+                matches_hotkey
+            }
+        }
+    }
+
+    /// Forget every press in progress: key-ups may have been missed (secure
+    /// desktop, suspend), so recorded decisions can be stale.
+    pub fn forget_all(&mut self) {
+        self.decided.clear();
+    }
+}
+
+#[cfg(test)]
+mod key_press_tests {
+    use super::*;
+
+    const SPACE: Key = Key::Space;
+    const ESC: Key = Key::Escape;
+
+    #[test]
+    fn blocked_press_takes_its_repeats_and_release_with_it() {
+        // Ctrl↓ Space↓ (hotkey) ... Ctrl↑ Space↑: the release no longer
+        // matches, but the app never saw the press, so it stays hidden.
+        let mut presses = KeyPresses::default();
+        assert!(presses.decide(SPACE, true, true));
+        assert!(presses.decide(SPACE, true, true));
+        assert!(presses.decide(SPACE, true, false));
+        assert!(presses.decide(SPACE, false, false));
+    }
+
+    #[test]
+    fn passed_press_is_released_even_when_the_hotkey_matches_by_then() {
+        // Photoshop: Space↓ (Hand tool) Ctrl↓ (Zoom) Space↑ Ctrl↑. The app
+        // saw the press, so it must see the release, or Space sticks.
+        let mut presses = KeyPresses::default();
+        assert!(!presses.decide(SPACE, true, false));
+        assert!(!presses.decide(SPACE, false, true));
+    }
+
+    #[test]
+    fn matching_repeat_of_a_passed_press_is_blocked_but_the_release_is_not() {
+        // Space held, Ctrl added: the manager fires on the matching repeat,
+        // so that repeat stays hidden; the release still gets through.
+        let mut presses = KeyPresses::default();
+        assert!(!presses.decide(SPACE, true, false));
+        assert!(presses.decide(SPACE, true, true));
+        assert!(!presses.decide(SPACE, true, false));
+        assert!(!presses.decide(SPACE, false, true));
+    }
+
+    #[test]
+    fn hotkey_registered_mid_press_does_not_steal_the_release() {
+        // Escape pressed before recording starts, released while the
+        // dynamic Escape cancel hotkey is registered.
+        let mut presses = KeyPresses::default();
+        assert!(!presses.decide(ESC, true, false));
+        assert!(!presses.decide(ESC, false, true));
+    }
+
+    #[test]
+    fn release_of_an_unseen_press_passes() {
+        let mut presses = KeyPresses::default();
+        assert!(!presses.decide(SPACE, false, true));
+    }
+
+    #[test]
+    fn keys_are_independent_and_next_press_decides_afresh() {
+        let mut presses = KeyPresses::default();
+        assert!(presses.decide(SPACE, true, true));
+        assert!(!presses.decide(ESC, true, false));
+        assert!(!presses.decide(ESC, false, true));
+        assert!(presses.decide(SPACE, false, false));
+        assert!(!presses.decide(SPACE, true, false));
+        assert!(!presses.decide(SPACE, false, false));
+    }
+
+    #[test]
+    fn forget_all_drops_stale_decisions() {
+        let mut presses = KeyPresses::default();
+        assert!(presses.decide(SPACE, true, true));
+        presses.forget_all();
+        assert!(!presses.decide(SPACE, true, false));
+        assert!(!presses.decide(SPACE, false, false));
+    }
 }
 
 #[cfg(test)]
